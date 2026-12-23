@@ -62,6 +62,57 @@ def test_get_arm_state_home_pose(session):
     run(body())
 
 
+def test_get_arm_state_flags_out_of_calibrated_range(session):
+    async def body():
+        await session.wait_for_inference()
+        # Force motor 5 outside its calibrated range directly in the fake bus state --
+        # simulates a motor that's drifted past a soft limit under load (the real
+        # incident this guards against), not a value sent via a normal command.
+        motor = session.client.bus.motors[5]
+        motor.present_position = motor.range_min - 50
+        session.client.push_frame_now()
+        await asyncio.sleep(0)
+
+        state = session.get_arm_state()
+        joint5 = next(j for j in state["joints"] if j["motor_id"] == 5)
+        assert joint5["out_of_calibrated_range"] is True
+        assert joint5["present_position_normalized"] < 0.0
+
+    run(body())
+
+
+def test_get_gripper_xyz_refuses_cleanly_on_out_of_range_motor(session):
+    async def body():
+        await session.wait_for_inference()
+        motor = session.client.bus.motors[5]
+        motor.present_position = motor.range_min - 50
+        session.client.push_frame_now()
+        await asyncio.sleep(0)
+
+        with pytest.raises(RuntimeError, match="outside its calibrated"):
+            await session.get_gripper_xyz()
+
+    run(body())
+
+
+def test_move_arm_pose_refuses_cleanly_when_other_joint_out_of_range(session):
+    async def body():
+        await session.wait_for_inference()
+        motor = session.client.bus.motors[5]
+        motor.present_position = motor.range_min - 50
+        session.client.push_frame_now()
+        await asyncio.sleep(0)
+
+        # Moving joint 4 still needs joint 5's *current* position for the workspace
+        # floor's FK check (joint 5 isn't part of this move's proposed positions) --
+        # must refuse cleanly rather than raising the raw ValueError from
+        # kinematics.normalized_to_radians.
+        with pytest.raises(RuntimeError, match="outside its calibrated"):
+            await session.move_arm_pose({4: 0.5})
+
+    run(body())
+
+
 def test_open_close_gripper(session):
     async def body():
         await session.wait_for_inference()
@@ -90,9 +141,13 @@ def test_set_gripper_partial(session):
 def test_move_joint_single(session):
     async def body():
         await session.wait_for_inference()
-        await session.move_joint(1, 0.5)
-        motor = session.get_motor("auto", 1)
-        assert motor["present_position"] == motor["range_min"] + 0.5 * (motor["range_max"] - motor["range_min"])
+        # joint 4 @ 0.45 (others at home) -- forward_kinematics gives z~=+0.046, above
+        # MIN_SAFE_Z_M, without touching joint 3 (which has its own, tighter floor --
+        # see JOINT_SAFE_MIN_NORMALIZED). Joints 1/2/5 barely affect z from home, so a
+        # single-joint test using any of those would trip the workspace floor instead.
+        await session.move_joint(4, 0.45)
+        motor = session.get_motor("auto", 4)
+        assert motor["present_position"] == motor["range_min"] + 0.45 * (motor["range_max"] - motor["range_min"])
 
     run(body())
 
@@ -116,6 +171,23 @@ def test_move_joint_rejects_below_safety_floor(session):
     run(body())
 
 
+def test_move_joint_rejects_below_joint_safe_min(session):
+    async def body():
+        await session.wait_for_inference()
+        before = session.get_motor("auto", 3)["present_position"]
+
+        # Motor 3 specifically -- see JOINT_SAFE_MIN_NORMALIZED in session.py for why
+        # this motor (and only this one) has a measured-safe floor tighter than its
+        # full calibrated range.
+        with pytest.raises(RuntimeError, match="measured-safe minimum"):
+            await session.move_joint(3, 0.5)
+
+        after = session.get_motor("auto", 3)["present_position"]
+        assert after == before
+
+    run(body())
+
+
 def test_move_joint_gripper_only_skips_floor_check(session):
     async def body():
         await session.wait_for_inference()
@@ -130,19 +202,19 @@ def test_move_joint_gripper_only_skips_floor_check(session):
 def test_move_arm_pose_multi(session):
     async def body():
         await session.wait_for_inference()
-        before_motor3 = session.get_motor("auto", 3)["present_position"]
+        before_motor2 = session.get_motor("auto", 2)["present_position"]
 
-        # 1=0.3, 5=0.7 chosen via forward_kinematics to stay above MIN_SAFE_Z_M --
-        # joint 1 and 2 together (e.g. 0.2/0.8) trips the workspace floor check, which
-        # is exactly the new safety behavior, just not what this test is exercising.
-        await session.move_arm_pose({1: 0.3, 5: 0.7})
+        # 1=0.3, 4=0.45 chosen via forward_kinematics to stay above MIN_SAFE_Z_M --
+        # joint 4 is what raises z here; joint 1 barely affects it. Avoids joint 3
+        # entirely, which has its own, tighter floor (JOINT_SAFE_MIN_NORMALIZED).
+        await session.move_arm_pose({1: 0.3, 4: 0.45})
 
         motor1 = session.get_motor("auto", 1)
-        motor5 = session.get_motor("auto", 5)
-        motor3 = session.get_motor("auto", 3)
+        motor4 = session.get_motor("auto", 4)
+        motor2 = session.get_motor("auto", 2)
         assert motor1["present_position"] == motor1["range_min"] + 0.3 * (motor1["range_max"] - motor1["range_min"])
-        assert motor5["present_position"] == motor5["range_min"] + 0.7 * (motor5["range_max"] - motor5["range_min"])
-        assert motor3["present_position"] == before_motor3
+        assert motor4["present_position"] == motor4["range_min"] + 0.45 * (motor4["range_max"] - motor4["range_min"])
+        assert motor2["present_position"] == before_motor2
 
     run(body())
 
@@ -175,9 +247,15 @@ def test_get_gripper_xyz_at_home(session):
 
 
 def _small_nudge_target() -> list[float]:
-    nudged = dict(kinematics.HOME_JOINT_RAD)
-    nudged[1] += 0.02
-    return list(kinematics.forward_kinematics(nudged))
+    # A direct Cartesian offset rather than a joint perturbation: joints 1/2/5 barely
+    # move z from home (stays within ~1cm of 0, i.e. right at/below MIN_SAFE_Z_M in this
+    # idealized/no-settling-bias fake backend -- see that constant's docstring), so any
+    # nudge needs to deliberately lift z to clear the workspace floor. This specific
+    # small lift was verified via solve_ik to also keep joint 3 above
+    # JOINT_SAFE_MIN_NORMALIZED and every joint's seed-to-solution delta under
+    # TESTING_MAX_JOINT_DELTA_RAD -- other nearby-seeming targets (e.g. adding any y
+    # offset) trip one or the other.
+    return [0.0, 0.0, 0.013]
 
 
 def _far_target() -> list[float]:
@@ -206,7 +284,10 @@ def test_move_to_xyz_seeds_ik_from_current_pose_for_continuity(session):
         # current pose, the optimizer converges to an arbitrary point in that redundant
         # null space each call (always starting from all-zero), so joint 7 could land
         # anywhere; seeded from "where the arm already is," it should stay put instead.
-        await session.move_to_xyz([0.0, 0.0, 0.04])
+        # Same target as _small_nudge_target() -- verified to also keep joint 3 above
+        # JOINT_SAFE_MIN_NORMALIZED; a bigger lift (e.g. the original 0.04) solves to
+        # joint 3 dropping below that floor in this idealized backend.
+        await session.move_to_xyz([0.0, 0.0, 0.013])
 
         after = (await session.get_gripper_xyz())["joint_rad"]
         assert after[7] == pytest.approx(before[7], abs=0.01)
@@ -220,6 +301,33 @@ def test_move_to_xyz_rejects_large_delta(session):
         before = await session.get_gripper_xyz()
         with pytest.raises(RuntimeError, match="Refusing move"):
             await session.move_to_xyz(_far_target())
+        after = await session.get_gripper_xyz()
+        assert after["joint_rad"] == before["joint_rad"]
+
+    run(body())
+
+
+def test_move_to_xyz_rejects_large_joint_delta(session, monkeypatch):
+    async def body():
+        await session.wait_for_inference()
+        before = await session.get_gripper_xyz()
+
+        # Force solve_ik to return a solution where one joint jumps far from the seed --
+        # simulates the singularity/branch-jump failure mode TESTING_MAX_JOINT_DELTA_RAD
+        # exists to catch (hit on real hardware, see session.py), without needing a real
+        # target that happens to trigger it.
+        real_solve_ik = kinematics.solve_ik
+
+        def fake_solve_ik(target, *, initial_joint_rad=None, **kwargs):
+            solution = dict(real_solve_ik(target, initial_joint_rad=initial_joint_rad, **kwargs))
+            solution[5] += 10 * session_mod.TESTING_MAX_JOINT_DELTA_RAD
+            return solution
+
+        monkeypatch.setattr(session_mod.kinematics, "solve_ik", fake_solve_ik)
+
+        with pytest.raises(RuntimeError, match="per-joint safety cap"):
+            await session.move_to_xyz(_small_nudge_target())
+
         after = await session.get_gripper_xyz()
         assert after["joint_rad"] == before["joint_rad"]
 
@@ -253,9 +361,11 @@ def test_go_home_from_offset(session):
 
 
 def _second_small_nudge_target() -> list[float]:
-    nudged = dict(kinematics.HOME_JOINT_RAD)
-    nudged[2] += 0.02
-    return list(kinematics.forward_kinematics(nudged))
+    """A second point distinct from _small_nudge_target(), close enough to stay within
+    TESTING_MAX_MOVE_DELTA_M of it for waypoint-sequence tests. Also verified via
+    solve_ik (seeded from _small_nudge_target()'s solution) to clear every safety check
+    -- see that function's docstring."""
+    return [0.0, 0.0, 0.02]
 
 
 def test_move_through_waypoints_sequence(session):
@@ -294,7 +404,13 @@ def test_pick_at_xyz_sequential_consistency(session):
     async def body():
         await session.wait_for_inference()
         target = _small_nudge_target()
-        result = await session.pick_at_xyz(target, approach_height_m=0.01)
+        # A smaller approach_height_m than the default -- the "approach" step (target z
+        # + approach_height_m) needs extra lift on top of the nudge target itself, and
+        # in this idealized fake backend that solves to joint 3 dropping below
+        # JOINT_SAFE_MIN_NORMALIZED for anything much bigger than this. Verified via the
+        # real pick_at_xyz call, not hand-derived -- this region is seed-sensitive
+        # enough that small floating-point differences in the IK seed change the result.
+        result = await session.pick_at_xyz(target, approach_height_m=0.003)
         assert [step["step"] for step in result["steps"]] == [
             "open_gripper",
             "approach",
@@ -312,7 +428,9 @@ def test_place_at_xyz_sequential_consistency(session):
     async def body():
         await session.wait_for_inference()
         target = _small_nudge_target()
-        result = await session.place_at_xyz(target, approach_height_m=0.01)
+        # See test_pick_at_xyz_sequential_consistency -- same reasoning for the smaller
+        # approach_height_m.
+        result = await session.place_at_xyz(target, approach_height_m=0.003)
         assert [step["step"] for step in result["steps"]] == [
             "approach",
             "descend",

@@ -60,6 +60,14 @@ IK_POSITION_TOLERANCE_M = 0.005
 # Empirically-verified, obstruction-free resting pose (found by hand on the physical
 # ElRobot, 2026-06-20) -- see the module docstring's "Origin/home convention" note. This
 # replaces the all-zero-radians pose as both the Cartesian origin and the default IK seed.
+#
+# Known issue (2026-06-21): this ideal constant differs measurably from where the real
+# arm actually settles after a real go_home (joint 3 in particular, ~0.04 rad gap
+# observed live), and that gap is large enough to repeatedly flip solve_ik onto
+# different redundant-joint branches for nominally identical small moves -- see
+# test_kinematics.py's test_home_joint_rad_pinned_values. Re-measuring this against a
+# real settled pose is tracked in the PID remediation plan (Phase 5) -- don't do it
+# ad hoc against a single observation, since real settling varies with load/PID state.
 HOME_JOINT_RAD: dict[int, float] = {
     1: -0.0496288,
     2: -1.5767316,

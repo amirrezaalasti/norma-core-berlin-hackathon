@@ -44,14 +44,47 @@ def _station_host() -> str:
 # unverified normalized<->radians calibration assumption this guards against).
 TESTING_MAX_MOVE_DELTA_M = 0.05
 
-# Placeholder workspace floor, in meters, relative to HOME_POSE_XYZ (see kinematics.py's
-# "Origin/home convention" -- HOME_POSE_XYZ is the *gripper's* position at rest, not the
-# robot's base). kinematics._home_offset_xyz()'s z component (~0.110m) is how far above
-# the base_link origin the gripper sits at home; -0.10 approximates "don't go below
-# roughly the base/mounting level" (a reasonable proxy for table height when the base is
-# table-mounted) with a little margin. This is still an uncalibrated approximation, not
-# a measured real table height -- recalibrate once that's actually measured on hardware.
-MIN_SAFE_Z_M = -0.10
+# Temporary testing safety cap -- catches an IK solution that jumps to a different
+# joint-space branch (e.g. near a singularity) even though the *Cartesian* move and the
+# FK-of-solution residual both look fine. Hit on real hardware 2026-06-20: a 1cm
+# Cartesian move solved to joint 5/6 swinging ~1.7-2.3 rad while still passing
+# solve_ik's own 5mm residual check, and the real motors landed 2.6cm from the
+# requested target. 0.3 rad (~17 deg) is comfortably above every legitimate small-move
+# delta observed so far (<=0.09 rad for a 1cm move) and well below that incident's jump.
+# Remove or raise once the redundancy-resolution behavior near singularities is
+# understood and bounded some other way.
+TESTING_MAX_JOINT_DELTA_RAD = 0.3
+
+# Workspace floor, in meters, relative to HOME_POSE_XYZ (see kinematics.py's "Origin/home
+# convention"). Measured on real hardware 2026-06-20 by commanding the gripper down in
+# small steps near the home x/y and watching motor current + physical contact: clean
+# (current 1-4) at commanded z=+0.0072 and +0.0046, rising current (9-18) by z=+0.002 down
+# to -0.0032, and confirmed physical table contact (current spike to 25, visually verified)
+# at z=-0.0135. The current-vs-z relationship wasn't cleanly monotonic -- the IK solver
+# picks different redundant joint-5/6/etc configurations call to call, and some of those
+# configurations are more strained than others independent of the literal z value -- so
+# 0.01 sits with margin above every confirmed-clean probe rather than hugging the measured
+# boundary exactly. NOTE: go_home's own target (HOME_JOINT_RAD, FK == exactly 0 by
+# construction) is *below* this floor; go_home is intentionally exempted from this check
+# (skip_floor_check=True) since it's a fixed, independently hand-verified-safe pose, not
+# an arbitrary target -- see move_motors_normalized.
+MIN_SAFE_Z_M = 0.01
+
+# Per-motor floor on normalized position, below the motor's full calibrated [0, 1]
+# range. Discovered on real hardware 2026-06-21: motor 3 (elbow-area joint) repeatably
+# stalled at raw step ~2920 (94.2% of its calibrated range 1062-3034) whenever commanded
+# lower than that, confirmed from two independent starting configurations (one via
+# incremental drift, one via a fresh decisive command seeded from HOME_JOINT_RAD).
+# Current stayed at 14-25 mA throughout -- far below any torque/current limit, and well
+# short of straining -- and no mechanical obstruction was visible on inspection. The
+# calibrated range (1062-3034) almost certainly reflects the bare motor's own rotation
+# limit, not the limit once assembled into the full arm; something in the assembled
+# geometry blocks the lower ~94% of that range that calibration never accounted for.
+# HOME_JOINT_RAD's joint 3 angle sits at ~95.8% normalized, just above this floor. 0.945
+# sits with a small margin above the confirmed stall point at 94.2%. Re-tune (or remove)
+# once this motor's range is recalibrated against the assembled arm, or the physical
+# cause is found and fixed.
+JOINT_SAFE_MIN_NORMALIZED: dict[int, float] = {3: 0.945}
 
 
 class StationSession:
@@ -269,11 +302,19 @@ class StationSession:
         joint_rad: dict[int, float] = {}
         for joint in arm_state["joints"]:
             motor_id = joint["motor_id"]
-            if motor_id not in proposed_arm_positions and "present_position_normalized" not in joint:
-                raise RuntimeError(
-                    f"Motor {motor_id} is not calibrated (no range_min/range_max); "
-                    "cannot verify the workspace safety floor for this move"
-                )
+            if motor_id not in proposed_arm_positions:
+                if "present_position_normalized" not in joint:
+                    raise RuntimeError(
+                        f"Motor {motor_id} is not calibrated (no range_min/range_max); "
+                        "cannot verify the workspace safety floor for this move"
+                    )
+                if joint.get("out_of_calibrated_range"):
+                    raise RuntimeError(
+                        f"Motor {motor_id} present position "
+                        f"({joint['present_position_normalized']:.4f}) is outside its "
+                        "calibrated 0.0-1.0 range -- cannot verify the workspace safety "
+                        "floor until this motor is back within range."
+                    )
             normalized = proposed_arm_positions.get(motor_id, joint.get("present_position_normalized"))
             joint_rad[motor_id] = kinematics.normalized_to_radians(normalized, motor_id)
 
@@ -282,16 +323,24 @@ class StationSession:
             raise RuntimeError(
                 f"Refusing move: resulting position {list(xyz)} has z={xyz[2]:.3f} m, "
                 f"below the workspace safety floor of {MIN_SAFE_Z_M} m. See "
-                "MIN_SAFE_Z_M in session.py -- this is an uncalibrated placeholder, not "
-                "a measured table height."
+                "MIN_SAFE_Z_M in session.py for how this was measured on real hardware."
             )
 
     async def move_motors_normalized(
         self,
         positions: dict[int, float],
         bus_serial: str = "auto",
+        *,
+        skip_floor_check: bool = False,
     ) -> dict[str, Any]:
-        """Move multiple motors in one sync_write batch."""
+        """Move multiple motors in one sync_write batch.
+
+        skip_floor_check: internal-only escape hatch for go_home -- HOME_JOINT_RAD's FK
+        is exactly MIN_SAFE_Z_M's reference point by construction (see that constant's
+        docstring), so the generic floor check would reject the one pose that's actually
+        independently verified safe. Not exposed on move_joint/move_arm_pose -- arbitrary
+        targets still go through the check.
+        """
         await self.ensure_connected()
         await self.wait_for_inference()
 
@@ -299,7 +348,8 @@ class StationSession:
             raise ValueError("positions must not be empty")
 
         resolved_serial, _, profile = self._resolve_bus(bus_serial)
-        self._check_workspace_floor_for_joint_move(positions, profile, resolved_serial)
+        if not skip_floor_check:
+            self._check_workspace_floor_for_joint_move(positions, profile, resolved_serial)
         goal_writes: list[tuple[int, bytes]] = []
         resolved_targets: dict[str, dict[str, Any]] = {}
 
@@ -307,6 +357,14 @@ class StationSession:
             if position < 0.0 or position > 1.0:
                 raise ValueError(
                     f"position for motor {motor_id} must be between 0.0 and 1.0"
+                )
+            safe_min = JOINT_SAFE_MIN_NORMALIZED.get(motor_id)
+            if safe_min is not None and position < safe_min:
+                raise RuntimeError(
+                    f"Refusing move: motor {motor_id} target {position:.4f} is below "
+                    f"its measured-safe minimum of {safe_min} (JOINT_SAFE_MIN_NORMALIZED "
+                    "in session.py) -- this motor repeatably stalled below this point on "
+                    "real hardware with no identified mechanical cause."
                 )
             motor = self.get_motor(resolved_serial, motor_id)
             steps = normalized_to_steps(
@@ -427,8 +485,8 @@ class StationSession:
         Temporary guardrail while the normalized<->radians calibration mapping is
         unverified against real hardware -- raise or remove once it's confirmed.
 
-        Also rejects targets below MIN_SAFE_Z_M (a placeholder workspace floor -- see
-        that constant's docstring).
+        Also rejects targets below MIN_SAFE_Z_M (a workspace floor measured on real
+        hardware -- see that constant's docstring).
 
         Seeds the IK solve with the arm's current joint configuration (not the all-zero
         default) -- this is a 7-DOF arm solving a 3-DOF position-only target, so there's
@@ -439,6 +497,13 @@ class StationSession:
         consecutive small Cartesian moves. Seeding from "where the arm already is" makes
         the solver converge to the *nearest* valid solution instead, so small moves stay
         smooth and redundant joints don't wander without cause.
+
+        The seeding above doesn't fully prevent the optimizer from jumping to a
+        different joint-space branch near a singularity -- see TESTING_MAX_JOINT_DELTA_RAD,
+        which rejects (after solving, before sending anything to the motors) any solution
+        where a single joint moved further than that cap. The full seed/solution is also
+        logged on every call so a future occurrence can be replayed in software --
+        unlike the incident that motivated this, where only 2 of 7 joints were recorded.
         """
         await self.ensure_connected()
         await self.wait_for_inference()
@@ -450,8 +515,7 @@ class StationSession:
             raise RuntimeError(
                 f"Refusing move: target {target} has z={target[2]:.3f} m, below the "
                 f"workspace safety floor of {MIN_SAFE_Z_M} m. See MIN_SAFE_Z_M in "
-                "session.py -- this is an uncalibrated placeholder, not a measured "
-                "table height."
+                "session.py for how this was measured on real hardware."
             )
         current = await self.get_gripper_xyz(resolved_serial)
         delta_m = math.dist(current["xyz"], target)
@@ -465,6 +529,31 @@ class StationSession:
             )
 
         joint_rad = kinematics.solve_ik(target, initial_joint_rad=current["joint_rad"])
+        self.logger.info(
+            "move_to_xyz target=%s current_xyz=%s seed->solution per joint: %s",
+            target,
+            current["xyz"],
+            {
+                motor_id: (current["joint_rad"][motor_id], angle)
+                for motor_id, angle in joint_rad.items()
+            },
+        )
+        for motor_id, angle in joint_rad.items():
+            seed_angle = current["joint_rad"][motor_id]
+            joint_delta = abs(angle - seed_angle)
+            if joint_delta > TESTING_MAX_JOINT_DELTA_RAD:
+                raise RuntimeError(
+                    f"Refusing move: IK solved joint {motor_id} to {angle:.4f} rad, "
+                    f"{joint_delta:.4f} rad from its current {seed_angle:.4f} rad -- "
+                    f"exceeds the temporary per-joint safety cap of "
+                    f"{TESTING_MAX_JOINT_DELTA_RAD} rad (TESTING_MAX_JOINT_DELTA_RAD in "
+                    "session.py) for what should be a small Cartesian move. This usually "
+                    "means the IK solver jumped to a different joint-space branch near a "
+                    "singularity -- the target may still be reachable from a different "
+                    "seed, but this call refuses to send a large, unexpected joint move "
+                    "to the real motors."
+                )
+
         normalized = kinematics.joint_rad_dict_to_normalized(joint_rad)
         result = await self.move_motors_normalized(normalized, resolved_serial)
         result["target_xyz"] = target
@@ -491,6 +580,15 @@ class StationSession:
                 raise RuntimeError(
                     f"Motor {motor_id} is not calibrated (no range_min/range_max); "
                     "cannot compute gripper position"
+                )
+            if joint.get("out_of_calibrated_range"):
+                raise RuntimeError(
+                    f"Motor {motor_id} present position "
+                    f"({joint['present_position_normalized']:.4f}) is outside its "
+                    "calibrated 0.0-1.0 range -- cannot compute gripper position until "
+                    "this motor is back within range. This can happen under sustained "
+                    "load with a weak position-control loop (steady-state error past a "
+                    "soft limit), not just calibration drift."
                 )
             joint_rad[motor_id] = kinematics.normalized_to_radians(
                 joint["present_position_normalized"], motor_id
@@ -574,10 +672,15 @@ class StationSession:
         safe, obstruction-free resting pose -- see kinematics.py's "Origin/home
         convention"). ElRobot only.
 
-        Goes straight to joint-space via move_arm_pose rather than through move_to_xyz,
-        since HOME_JOINT_RAD already *is* the joint angles -- routing it through IK
-        would mean re-solving for a pose we already know exactly, for no benefit and
-        with needless convergence risk.
+        Goes straight to joint-space via move_motors_normalized rather than through
+        move_to_xyz, since HOME_JOINT_RAD already *is* the joint angles -- routing it
+        through IK would mean re-solving for a pose we already know exactly, for no
+        benefit and with needless convergence risk.
+
+        Bypasses MIN_SAFE_Z_M's floor check (skip_floor_check=True): HOME_JOINT_RAD's FK
+        is exactly that constant's z=0 reference point by construction, which sits below
+        MIN_SAFE_Z_M -- the generic check would reject this pose even though it's the one
+        independently hand-verified safe on real hardware. See MIN_SAFE_Z_M's docstring.
         """
         await self.ensure_connected()
         await self.wait_for_inference()
@@ -585,7 +688,9 @@ class StationSession:
         self._require_elrobot(profile)
 
         normalized = kinematics.joint_rad_dict_to_normalized(kinematics.HOME_JOINT_RAD)
-        result = await self.move_arm_pose(normalized, resolved_serial)
+        result = await self.move_motors_normalized(
+            normalized, resolved_serial, skip_floor_check=True
+        )
         result["pose"] = "home"
         return result
 

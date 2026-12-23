@@ -44,6 +44,32 @@ def test_home_pose_forward_kinematics():
     assert np.allclose(xyz, kinematics.HOME_POSE_XYZ, atol=1e-4)
 
 
+def test_home_joint_rad_pinned_values():
+    """Pins HOME_JOINT_RAD's literal values so a future edit (e.g. re-measuring it
+    against the arm's real settled position, per the seed-sensitivity issue noted on
+    its definition) is a deliberate, visible test change -- not a silent drift.
+
+    This constant differs measurably from where the real arm actually settles after a
+    real go_home (observed live: real joint 3 ~1.575 rad vs this ideal 1.6155 rad, a
+    ~0.04 rad gap) -- small enough to look like noise, large enough to repeatedly flip
+    solve_ik onto different redundant-joint branches for nominally identical targets
+    during live testing. Don't "fix" this constant to match a single observed real
+    pose without re-deriving it properly (a different real settle, under different
+    load/PID conditions, will land somewhere else again).
+    """
+    expected = {
+        1: -0.0496288,
+        2: -1.5767316,
+        3: 1.6155414,
+        4: 0.0774959,
+        5: -0.0040240,
+        6: -0.1004396,
+        7: -2.4506225,
+    }
+    for motor_id, angle in expected.items():
+        assert kinematics.HOME_JOINT_RAD[motor_id] == pytest.approx(angle, abs=1e-6)
+
+
 def test_all_zero_radians_forward_kinematics():
     xyz = kinematics.forward_kinematics({i: 0.0 for i in range(1, 8)})
     assert np.allclose(xyz, ALL_ZERO_RAD_XYZ, atol=1e-4)

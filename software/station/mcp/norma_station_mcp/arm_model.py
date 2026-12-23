@@ -63,10 +63,17 @@ def annotate_motor(motor: dict[str, Any], profile: ArmProfile) -> dict[str, Any]
         if range_min < range_max:
             span = range_max - range_min
             present = motor["present_position"]
-            annotated["present_position_normalized"] = round(
-                (present - range_min) / span, 4
-            )
-            annotated["target_position_normalized"] = round(
+            present_normalized = round((present - range_min) / span, 4)
+            target_normalized = round(
                 (motor["target_position"] - range_min) / span, 4
             )
+            annotated["present_position_normalized"] = present_normalized
+            annotated["target_position_normalized"] = target_normalized
+            # Deliberately not clamped -- a motor drifting past its calibrated range is
+            # itself diagnostic (e.g. a steady-state position-control error under load,
+            # not just rounding noise), and hiding it would mask exactly that signal.
+            # Cartesian/IK callers (get_gripper_xyz, the workspace-floor check) check
+            # this flag and refuse cleanly rather than feeding an out-of-range value
+            # into kinematics.normalized_to_radians, which raises uncontrolled otherwise.
+            annotated["out_of_calibrated_range"] = not (0.0 <= present_normalized <= 1.0)
     return annotated

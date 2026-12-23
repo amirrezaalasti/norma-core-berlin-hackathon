@@ -1109,6 +1109,50 @@ impl St3215Port {
         port: &mut tokio_serial::SerialStream,
         motor_id: u8,
     ) -> Result<bool, protocol::Error> {
+        let result = Self::reset_calibration_unlocked(port, motor_id).await;
+
+        // Always attempt to restore the EEPROM lock, even if a step above failed/timed
+        // out partway through. Otherwise a single timeout leaves the motor's Lock
+        // register stuck at 0 (unlocked) indefinitely.
+        info!("ResetCalibration: Re-locking EEPROM for motor {}", motor_id);
+        let lock_reg_write_req = protocol::ST3215Request::Write {
+            motor: motor_id,
+            address: protocol::RamRegister::Lock.address(),
+            data: Bytes::from_static(&[1]),
+        };
+        match lock_reg_write_req
+            .async_readwrite(port, ST3215_COMMAND_TIMEOUT_MS)
+            .await
+        {
+            Err(e) => {
+                warn!(
+                    "ResetCalibration: failed to re-lock EEPROM for motor {}: {}",
+                    motor_id, e
+                );
+            }
+            Ok(_) => {
+                let action_req = protocol::ST3215Request::Action { motor: motor_id };
+                if let Err(e) = action_req
+                    .async_readwrite(port, ST3215_COMMAND_TIMEOUT_MS)
+                    .await
+                {
+                    warn!(
+                        "ResetCalibration: failed to trigger lock action for motor {}: {}",
+                        motor_id, e
+                    );
+                } else {
+                    info!("ResetCalibration: EEPROM re-locked for motor {}", motor_id);
+                }
+            }
+        }
+
+        result
+    }
+
+    async fn reset_calibration_unlocked(
+        port: &mut tokio_serial::SerialStream,
+        motor_id: u8,
+    ) -> Result<bool, protocol::Error> {
         info!(
             "Processing ST3215 ResetCalibration command - Motor: {}",
             motor_id
@@ -1155,26 +1199,6 @@ impl St3215Port {
         )
         .await?;
         info!("ResetCalibration: Offset zeroed for motor {}", motor_id);
-
-        // Step 3: RegWrite to lock register with 1
-        info!("ResetCalibration: Locking EEPROM for motor {}", motor_id);
-        let unlock_reg_write_req = protocol::ST3215Request::Write {
-            motor: motor_id,
-            address: protocol::RamRegister::Lock.address(),
-            data: Bytes::from_static(&[1]),
-        };
-        unlock_reg_write_req
-            .async_readwrite(port, ST3215_COMMAND_TIMEOUT_MS)
-            .await?;
-        info!("ResetCalibration: EEPROM locked for motor {}", motor_id);
-
-        // Step 4: Action
-        info!("ResetCalibration: Triggering action for motor {}", motor_id);
-        let action_req = protocol::ST3215Request::Action { motor: motor_id };
-        action_req
-            .async_readwrite(port, ST3215_COMMAND_TIMEOUT_MS)
-            .await?;
-        info!("ResetCalibration: Action triggered for motor {}", motor_id);
 
         info!(
             "ST3215 ResetCalibration command completed for Motor: {}",
